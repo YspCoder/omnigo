@@ -3,10 +3,72 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/YspCoder/omnigo/dto"
 )
+
+func TestOpenAISVGGenerationAndEdit(t *testing.T) {
+	const image = "data:image/png;base64,aGVsbG8="
+	const result = `{"data":[{"b64_json":"PHN2Zy8+"}],"output_format":"svg","usage":{"total_tokens":10},"svg_usage":{"model":"author","total_tokens":7}}`
+	for _, edit := range []bool{false, true} {
+		request := &dto.MediaRequest{Type: dto.MediaTypeImage, Model: "gpt-image-2.6-flare", Prompt: "Draw an icon", Extra: map[string]any{
+			"output_format": "svg", "complexity": "low", "svg": map[string]any{"model": "author", "reasoning": map[string]string{"effort": "high"}},
+		}, Options: map[string]any{"complexity": "medium"}}
+		if edit {
+			request.Extra["image"], request.Extra["markup"] = image, image
+		}
+		cfg := &ProviderConfig{APIKey: "test", BaseURL: "https://example.invalid", HTTPClient: &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+			if edit {
+				if err := r.ParseMultipartForm(1 << 20); err != nil {
+					t.Fatal(err)
+				}
+				defer r.MultipartForm.RemoveAll()
+				if r.URL.Path != "/images/edits" || r.FormValue("output_format") != "svg" || r.FormValue("svg[model]") != "author" || r.FormValue("svg[reasoning][effort]") != "high" || r.FormValue("complexity") != "medium" || len(r.MultipartForm.File["markup"]) != 1 {
+					t.Fatalf("edit request %s %+v", r.URL, r.MultipartForm)
+				}
+			} else {
+				var body struct {
+					Format     string `json:"output_format"`
+					Complexity string
+					SVG        struct {
+						Model     string
+						Reasoning struct{ Effort string }
+					}
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				if r.URL.Path != "/images/generations" || body.Format != "svg" || body.Complexity != "medium" || body.SVG.Model != "author" || body.SVG.Reasoning.Effort != "high" {
+					t.Fatalf("generation request %s %+v", r.URL, body)
+				}
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(result))}, nil
+		})}}
+		resp, err := (&OpenAIAdaptor{}).Media(t.Context(), cfg, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svgUsage, _ := resp.Metadata["svg_usage"].(json.RawMessage)
+		if len(resp.Data) != 1 || resp.Data[0].B64JSON != "PHN2Zy8+" || resp.Data[0].MIMEType != "image/svg+xml" || resp.Usage.TotalTokens != 10 || string(svgUsage) != `{"model":"author","total_tokens":7}` {
+			t.Fatalf("SVG response %+v", resp)
+		}
+	}
+}
+
+func TestOpenAIImageSynchronousFormats(t *testing.T) {
+	for _, format := range []string{"svg", "gif"} {
+		request := &dto.MediaRequest{Type: dto.MediaTypeImage, Extra: map[string]any{"output_format": format}}
+		calls := 0
+		cfg := streamTestConfig("", "text/event-stream", &calls)
+		if _, err := (&OpenAIAdaptor{}).StreamMedia(t.Context(), cfg, request); err == nil || calls != 0 {
+			t.Fatalf("stream %s: calls=%d err=%v", format, calls, err)
+		}
+	}
+}
 
 func TestOpenAIImagePreservesUsage(t *testing.T) {
 	const body = `{"created":1,"data":[{"b64_json":"aGVsbG8="}],"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"text_tokens":6,"image_tokens":4},"output_tokens_details":{"text_tokens":1,"image_tokens":19}}}`

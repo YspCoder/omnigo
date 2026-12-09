@@ -21,6 +21,35 @@ Groq、Moonshot 继续使用现有 OpenAI 兼容聊天协议。Vidu、Pai 和 Cu
 
 图片 `StreamMedia` 支持生成和编辑，部分图和最终图以事件返回。调用方需要同时处理事件类型、图片数据和用量，不能把所有 `Text` 当作自然语言。`Extra["partial_images"]` 可传官方支持的部分图数量。
 
+### GPT Image 2.6 的 SVG 输出
+
+`gpt-image-2.6-sunburst` 和 `gpt-image-2.6-flare` 支持在已开通 SVG 权限的项目中生成可编辑矢量图。使用同步 `Media`，设置 `Extra["output_format"] = "svg"`。一次返回一张，省略 `partial_images` 和 `output_compression`。
+
+```go
+resp, err := llm.Media(ctx, &dto.MediaRequest{
+    Type:  dto.MediaTypeImage,
+    Model: "gpt-image-2.6-flare",
+    Prompt: "为一家书店设计双色矢量图标，使用简洁的几何形状。",
+    Extra: map[string]any{"output_format": "svg"},
+})
+if err != nil {
+    return err
+}
+if len(resp.Data) == 0 || resp.Data[0].B64JSON == "" {
+    return fmt.Errorf("未返回 SVG 图像")
+}
+svg, err := base64.StdEncoding.DecodeString(resp.Data[0].B64JSON)
+if err != nil {
+    return err
+}
+return os.WriteFile("bookstore.svg", svg, 0644)
+```
+
+- 编辑现有图片时，在 `Extra["image"]` 或 `Extra["images"]` 提供 PNG、JPEG 或 WebP 参考图，可得到 SVG 输出。用透明 PNG 标注修改位置时传 `Extra["markup"]`，标注与首张参考图同尺寸，和 `mask` 二选一。
+- `Extra["complexity"]` 控制图像模型的规划程度，可取 `low`、`medium` 或 `high`。启用了 SVG 作者模型选择的项目还可以用 `Extra["svg"]` 传入包含 `model` 和可选 `reasoning.effort` 的对象。
+- SVG 返回的 MIME 类型是 `image/svg+xml`。图像渲染用量在 `resp.Usage`，服务端单独报告的 SVG 作者用量在 `resp.Metadata["svg_usage"]`。
+- 动图使用同步 `Media` 和 `Extra["output_format"] = "gif"`，可用 `frame_count` 和 `frame_duration_ms` 设置帧数与每帧时长。[OpenAI 官方图像指南](https://developers.openai.com/api/docs/guides/image-generation/)
+
 **官方 Sora / Videos API 已于 2026-09-24 下线**，因此没有把 SDK 残留的视频类型注册为可用能力。现有自定义网关 `PollingURL` 查询仍保留。
 
 ## 工具调用与多模态输入

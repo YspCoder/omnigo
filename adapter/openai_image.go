@@ -29,13 +29,13 @@ func (a *OpenAIAdaptor) imageRequest(ctx context.Context, config *ProviderConfig
 			payload[key] = value
 		}
 	}
-	for _, key := range []string{"background", "input_fidelity", "moderation", "output_compression", "output_format", "partial_images", "user", "safety_identifier"} {
+	for _, key := range []string{"background", "complexity", "frame_count", "frame_duration_ms", "input_fidelity", "moderation", "output_compression", "output_format", "partial_images", "svg", "user", "safety_identifier"} {
 		if value, ok := request.Extra[key]; ok {
 			payload[key] = value
 		}
 	}
 	for key, value := range request.Options {
-		if key != "image" && key != "images" && key != "files" && key != "mask" {
+		if key != "image" && key != "images" && key != "files" && key != "mask" && key != "markup" {
 			payload[key] = value
 		}
 	}
@@ -47,6 +47,23 @@ func (a *OpenAIAdaptor) imageRequest(ctx context.Context, config *ProviderConfig
 	inputs := utils.ParseExtraImageInputs(request.Extra)
 	if optionsInputs := utils.ParseExtraImageInputs(request.Options); len(optionsInputs) > 0 {
 		inputs = optionsInputs
+	}
+	masks := utils.ContentImageURLs(openAIImageOption(request, "mask"))
+	markup := openAIImageOption(request, "markup")
+	if markup != nil && (len(inputs) == 0 || len(masks) > 0) {
+		return nil, fmt.Errorf("openai markup requires an input image and cannot be combined with a mask")
+	}
+	format := fmt.Sprint(payload["output_format"])
+	if format == "svg" || format == "gif" {
+		if stream || payload["partial_images"] != nil || payload["output_compression"] != nil {
+			return nil, fmt.Errorf("openai %s output requires synchronous generation without partial_images or output_compression", format)
+		}
+		if format == "svg" && payload["n"] != nil && fmt.Sprint(payload["n"]) != "1" {
+			return nil, fmt.Errorf("openai SVG output requires n=1")
+		}
+		if format == "gif" && len(masks) > 0 {
+			return nil, fmt.Errorf("openai GIF output does not support a mask")
+		}
 	}
 	if len(inputs) == 0 {
 		body, err := json.Marshal(payload)
@@ -64,19 +81,29 @@ func (a *OpenAIAdaptor) imageRequest(ctx context.Context, config *ProviderConfig
 		return nil, fmt.Errorf("openai image prompt must be a string")
 	}
 	params := openai.ImageEditParams{Prompt: prompt, Image: openAIImageEditInput(images)}
-	maskValue := request.Extra["mask"]
-	if value, ok := request.Options["mask"]; ok {
-		maskValue = value
-	}
-	masks := utils.ContentImageURLs(maskValue)
-	if len(masks) > 1 {
-		return nil, fmt.Errorf("openai image edit accepts one mask")
-	}
-	if len(masks) == 1 {
-		params.Mask, err = openAIImageReferenceReader(ctx, a.httpClient, masks[0], 0)
+	if len(masks) > 0 || markup != nil {
+		key, files, dest := "mask", masks, &params.Mask
+		if markup != nil {
+			key, files, dest = "markup", utils.ContentImageURLs(markup), &params.Markup
+		}
+		if len(files) != 1 {
+			return nil, fmt.Errorf("openai image edit requires one %s image", key)
+		}
+		*dest, err = openAIImageReferenceReader(ctx, a.httpClient, files[0], 0)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if svg := payload["svg"]; svg != nil {
+		// Use the SDK's nested multipart encoding for svg[model] and svg[reasoning][effort].
+		raw, err := json.Marshal(svg)
+		if err != nil {
+			return nil, fmt.Errorf("encode openai svg options: %w", err)
+		}
+		if err := json.Unmarshal(raw, &params.Svg); err != nil {
+			return nil, fmt.Errorf("decode openai svg options: %w", err)
+		}
+		delete(payload, "svg")
 	}
 	extras := make(map[string]interface{}, len(payload))
 	for key, value := range payload {
@@ -96,6 +123,13 @@ func (a *OpenAIAdaptor) imageRequest(ctx context.Context, config *ProviderConfig
 	return a.doOpenAIRequest(ctx, config, "/images/edits", contentType, body)
 }
 
+func openAIImageOption(r *dto.MediaRequest, key string) any {
+	if value, ok := r.Options[key]; ok {
+		return value
+	}
+	return r.Extra[key]
+}
+
 func (a *OpenAIAdaptor) generateImage(ctx context.Context, config *ProviderConfig, request *dto.MediaRequest) (*dto.MediaResponse, error) {
 	response, err := a.imageRequest(ctx, config, request, false)
 	if err != nil {
@@ -113,10 +147,11 @@ func (a *OpenAIAdaptor) generateImage(ctx context.Context, config *ProviderConfi
 	if err := json.Unmarshal(body, &result); err != nil {
 		return nil, err
 	}
+	media := openAIImageResponse(&result, openAIImageOption(request, "output_format"))
 	if async, _ := utils.GetBoolExtra(request.Extra, "async"); async {
-		return openAIAsyncImageResponse(&result)
+		return openAIAsyncImageResponse(&result, media)
 	}
-	return openAIImageResponse(&result), nil
+	return media, nil
 }
 
 func (a *OpenAIAdaptor) streamImages(ctx context.Context, config *ProviderConfig, request *dto.MediaRequest) (dto.TokenStream, error) {

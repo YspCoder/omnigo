@@ -793,17 +793,12 @@ type openAIAsyncTaskResponse struct {
 	} `json:"error"`
 }
 
-func openAIAsyncImageResponse(resp *openai.ImagesResponse) (*dto.MediaResponse, error) {
-	if resp == nil {
-		return nil, fmt.Errorf("openai returned an empty async image response")
-	}
-
+func openAIAsyncImageResponse(resp *openai.ImagesResponse, result *dto.MediaResponse) (*dto.MediaResponse, error) {
 	var task openAIAsyncTaskResponse
 	if err := json.Unmarshal([]byte(resp.RawJSON()), &task); err != nil {
 		return nil, fmt.Errorf("decode openai async image response: %w", err)
 	}
 
-	result := openAIImageResponse(resp)
 	if len(result.Data) == 0 && len(task.Data) > 0 {
 		result.Data = append([]dto.ImageData(nil), task.Data...)
 		result.URL = openAIFirstImageURL(task.Data)
@@ -820,12 +815,27 @@ func openAIAsyncImageResponse(resp *openai.ImagesResponse) (*dto.MediaResponse, 
 	return result, nil
 }
 
-func openAIImageResponse(resp *openai.ImagesResponse) *dto.MediaResponse {
+func openAIImageResponse(resp *openai.ImagesResponse, requestedFormat any) *dto.MediaResponse {
 	res := &dto.MediaResponse{Usage: usageFromJSON(json.RawMessage(resp.Usage.RawJSON()))}
+	if resp.JSON.SvgUsage.Valid() {
+		res.Metadata = map[string]any{"svg_usage": json.RawMessage(resp.SvgUsage.RawJSON())}
+	}
+	format := string(resp.OutputFormat)
+	if format == "" && requestedFormat != nil {
+		format = fmt.Sprint(requestedFormat)
+	}
+	var mimeType string
+	switch format {
+	case "svg":
+		mimeType = "image/svg+xml"
+	case "png", "jpeg", "webp", "gif":
+		mimeType = "image/" + format
+	}
 	for _, img := range resp.Data {
 		res.Data = append(res.Data, dto.ImageData{
-			URL:     img.URL,
-			B64JSON: img.B64JSON,
+			URL:      img.URL,
+			B64JSON:  img.B64JSON,
+			MIMEType: mimeType,
 		})
 	}
 	if len(res.Data) > 0 {
