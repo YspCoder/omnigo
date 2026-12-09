@@ -41,7 +41,38 @@ Claude 支持 `Message.ImageURL`（HTTP(S) 或 base64 data URL）、`Message.Fil
 - `last_frame`：尾帧，必须同时传 `first_frame`。
 - `reference_images`：资产参考图，最多 3 张，不能与首尾帧同时使用。
 
-适配器先下载图片并内联，再调用 `GenerateVideos`。不合法的组合会在请求上游前报错。宽高比仍然从 `Size` 读取。
+适配器先下载图片并内联，再调用 `predictLongRunning`。不合法的组合会在请求上游前报错。宽高比仍然从 `Size` 读取。
+
+## Google Nano Banana 3
+
+`Model: "gemini-nano-banana-3"` 配合 `Type: dto.MediaTypeImage` 使用。普通请求用 `Media`，流式用 `StreamMedia`。两者默认走 `v1beta` 的 GenerateContent。
+
+| 能力 | 请求写法 |
+| --- | --- |
+| 文生图、参考图编辑 | 用 `Prompt` 描述结果。参考图放在 `Messages[].ImageURL` 或 `Extra["images"]`，支持 URL 和图像 data URL |
+| 分辨率 | `Resolution: "8K"`，可配 `Size: "16:9"`。在 GenerateContent 中指定像素尺寸时，单独填写 `Size: "1536x1024"` |
+| 直接放大 | `Extra["image_task"] = "UPSCALE"`，传 1–14 张图，省略提示词和宽高比。目标为 2K、4K 或 8K，8K 需要达到官方最低输入尺寸 |
+| 透明 PNG、抠图 | `Extra["image_background"] = "TRANSPARENT"`。抠图时提供原图，在提示词中指明要提取的对象 |
+| 深度图、实例分割图、法线图 | 提供原图，在提示词中指定深度色标、每个实例的纯色编码或相机空间法线的 RGB 编码。需要无损 PNG 时选 Interactions 并设置 `ResponseFormat: "image/png"` |
+| 多图与栅格拆层 | 用提示词描述每张图，或用 `N` 请求数量。拆层时指定 3–6 个同画布图层，背景设为 `AUTO`，第一个结果为补全后的背景。模型决定实际返回张数 |
+| 可编辑分层 SVG | `Extra["image_task"] = "SVG_LAYERING"`。按 `Data[].MIMEType` 读取 SVG 和 PNG 预览 |
+| 二值硬掩码编辑 | 提供底图和 `Extra["mask"]`。第一张参考图作为底图。掩码为同尺寸 PNG，白色区域可编辑，黑色区域保留 |
+| 搜索与思考强度 | `Extra["web_search"]`、`Extra["image_search"]` 分别传布尔值。`Extra["thinking_level"]` 可取 `minimal`、`medium`、`high`。直接放大与 SVG 分层须省略搜索工具 |
+| 图文混排 | 在提示词里描述图文顺序。GenerateContent 普通响应的 `Metadata["content_parts"]` 依次给出 `text` 或指向 `Data` 的 `image_index`。流式响应按顺序发出 `text` 和 `image` 事件 |
+
+```go
+req := &dto.MediaRequest{
+    Type: dto.MediaTypeImage, Model: "gemini-nano-banana-3",
+    Prompt: "把照片中的茶壶和茶杯分别抠出，各返回一张透明 PNG，保留原图位置。",
+    Resolution: "2K",
+    Extra: map[string]any{
+        "image": sourceImageURL, "image_background": "TRANSPARENT",
+    },
+}
+resp, err := llm.Media(ctx, req)
+```
+
+图片字节以 Base64 保存在 `resp.Data[i].B64JSON`。Web 或图片搜索的来源信息在 GenerateContent 的 `Metadata["grounding_metadata"]` 中，按候选索引存放。Interactions 的图文顺序和搜索来源可从原生 `steps` 读取。[Google 官方模型说明](https://ai.google.dev/gemini-api/docs/models/gemini-nano-banana-3) · [图像生成与编辑指南](https://ai.google.dev/gemini-api/docs/image-generation)
 
 ## Google Interactions
 

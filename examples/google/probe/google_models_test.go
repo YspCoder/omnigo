@@ -26,8 +26,9 @@ func TestGoogleModelsLive(t *testing.T) {
 	defer cancel()
 
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey:  apiKey,
-		Backend: genai.BackendGeminiAPI,
+		APIKey:      apiKey,
+		Backend:     genai.BackendGeminiAPI,
+		HTTPOptions: genai.HTTPOptions{APIVersion: "v1beta"},
 	})
 	if err != nil {
 		t.Fatalf("create genai client: %v", err)
@@ -134,8 +135,9 @@ func TestGoogleListModelsLive(t *testing.T) {
 	defer cancel()
 
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey:  apiKey,
-		Backend: genai.BackendGeminiAPI,
+		APIKey:      apiKey,
+		Backend:     genai.BackendGeminiAPI,
+		HTTPOptions: genai.HTTPOptions{APIVersion: "v1beta"},
 	})
 	if err != nil {
 		t.Fatalf("create genai client: %v", err)
@@ -226,13 +228,7 @@ func googleShouldProbeModel(name string, actions []string) bool {
 	if lower == "" {
 		return false
 	}
-	if strings.HasPrefix(lower, "veo") || strings.Contains(lower, "video") {
-		return true
-	}
-	if strings.HasPrefix(lower, "imagen-") {
-		return true
-	}
-	if strings.Contains(lower, "image") {
+	if googleProbeMode(lower) != "text" {
 		return true
 	}
 	for _, action := range actions {
@@ -249,7 +245,7 @@ func googleProbeMode(model string) string {
 	if strings.HasPrefix(name, "veo") || strings.Contains(name, "video") {
 		return "video"
 	}
-	if strings.Contains(name, "image") || strings.HasPrefix(name, "imagen-") {
+	if strings.Contains(name, "image") || strings.Contains(name, "gemini-nano-banana-") {
 		return "image"
 	}
 	return "text"

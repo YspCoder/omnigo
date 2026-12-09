@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -31,8 +32,9 @@ func (a *GoogleAdaptor) getClient(ctx context.Context, cfg *ProviderConfig) (*ge
 		return a.client, nil
 	}
 	cc := &genai.ClientConfig{
-		APIKey:  cfg.APIKey,
-		Backend: genai.BackendGeminiAPI,
+		APIKey:      cfg.APIKey,
+		Backend:     genai.BackendGeminiAPI,
+		HTTPOptions: genai.HTTPOptions{APIVersion: "v1beta"},
 	}
 	httpClient, err := providerHTTPClient(cfg)
 	if err != nil {
@@ -126,39 +128,9 @@ func (a *GoogleAdaptor) Media(ctx context.Context, cfg *ProviderConfig, r *dto.M
 			}
 			return googleContentResponse(resp), nil
 		}
-		resp, err := c.Models.GenerateImages(ctx, model, utils.MediaPromptWithSystem(r), a.toImgCfg(r))
-		if err != nil {
-			return nil, err
-		}
-		res := &dto.MediaResponse{}
-		for _, img := range resp.GeneratedImages {
-			if img.Image == nil {
-				continue
-			}
-			data := dto.ImageData{MIMEType: img.Image.MIMEType}
-			if img.Image.GCSURI != "" {
-				data.URL = img.Image.GCSURI
-			}
-			if len(img.Image.ImageBytes) > 0 {
-				data.B64JSON = base64.StdEncoding.EncodeToString(img.Image.ImageBytes)
-			}
-			res.Data = append(res.Data, data)
-		}
-		if len(res.Data) > 0 {
-			res.URL = res.Data[0].URL
-		}
-		return res, nil
+		return googleImagen(ctx, c, r)
 	case dto.MediaTypeVideo:
-		frames, err := googleVideoFramesFromRequest(r)
-		if err != nil {
-			return nil, err
-		}
-		config := a.toVidCfg(r)
-		image, err := frames.apply(ctx, googleHTTPClient(c), config)
-		if err != nil {
-			return nil, err
-		}
-		op, err := c.Models.GenerateVideos(ctx, r.Model, utils.MediaPromptWithSystem(r), image, config)
+		op, err := googleVeo(ctx, c, r)
 		if err != nil {
 			return nil, err
 		}
@@ -250,19 +222,47 @@ func (a *GoogleAdaptor) toContents(ctx context.Context, c *genai.Client, r *dto.
 }
 
 func (a *GoogleAdaptor) toMediaPromptContents(ctx context.Context, c *genai.Client, r *dto.MediaRequest) ([]*genai.Content, error) {
-	parts := make([]*genai.Part, 0, 1+len(googleAllImageInputs(r)))
-	if prompt := strings.TrimSpace(utils.MediaPromptWithSystem(r)); prompt != "" {
+	var parts []*genai.Part
+	prompt := strings.TrimSpace(r.Prompt)
+	if prompt == "" {
+		var texts []string
+		for _, message := range r.Messages {
+			if text, ok := messageContentText(message.Content); message.Role == "user" && ok && strings.TrimSpace(text) != "" {
+				texts = append(texts, text)
+			}
+		}
+		prompt = strings.Join(texts, "\n\n")
+	}
+	if prompt = googleImageCountPrompt(prompt, r); prompt != "" {
 		parts = append(parts, genai.NewPartFromText(prompt))
 	}
-	imageParts, err := googleImagePartsFromInputs(ctx, googleHTTPClient(c), googleAllImageInputs(r))
+	inputs, err := googleImageReferences(googleAllImageInputs(r), r.Extra["mask"])
 	if err != nil {
 		return nil, err
 	}
-	parts = append(parts, imageParts...)
+	for _, input := range inputs {
+		part, err := googleImagePartFromInput(ctx, googleHTTPClient(c), input.url)
+		if err != nil {
+			return nil, err
+		}
+		if input.role != "" {
+			part.ImageMetadata = &genai.ImageMetadata{ReferenceType: input.role}
+		}
+		parts = append(parts, part)
+	}
 	if len(parts) == 0 {
 		return nil, nil
 	}
 	return []*genai.Content{{Role: genai.RoleUser, Parts: parts}}, nil
+}
+
+// Gemini returns multiple images as parts of one candidate. The count is
+// requested in the prompt; UPSCALE and SVG_LAYERING define their own outputs.
+func googleImageCountPrompt(prompt string, r *dto.MediaRequest) string {
+	if r.Type == dto.MediaTypeImage && r.N > 1 && utils.GetStringExtra(r.Extra, "image_task") == "" {
+		return strings.TrimSpace(fmt.Sprintf("%s\n\nReturn %d separate images in this response.", prompt, r.N))
+	}
+	return prompt
 }
 
 func (a *GoogleAdaptor) toGenCfg(r *dto.MediaRequest) (*genai.GenerateContentConfig, error) {
@@ -282,72 +282,91 @@ func (a *GoogleAdaptor) toGenCfg(r *dto.MediaRequest) (*genai.GenerateContentCon
 	return cfg, googleApplyTools(cfg, r)
 }
 
-func (a *GoogleAdaptor) toImgCfg(r *dto.MediaRequest) *genai.GenerateImagesConfig {
-	cfg := &genai.GenerateImagesConfig{}
-	if r.N > 0 {
-		cfg.NumberOfImages = int32(r.N)
-	}
-	if r.ResponseFormat != "" {
-		cfg.OutputMIMEType = r.ResponseFormat
-	}
-	cfg.AspectRatio, cfg.ImageSize = normalizeGoogleImageShape(r.Size, r.Resolution)
-	return cfg
-}
-
 func (a *GoogleAdaptor) toImgContentCfg(r *dto.MediaRequest) (*genai.GenerateContentConfig, error) {
 	cfg, err := a.toGenCfg(r)
 	if err != nil {
 		return nil, err
 	}
 	cfg.ResponseModalities = []string{"TEXT", "IMAGE"}
-	cfg.ImageConfig = &genai.ImageConfig{}
-	cfg.ImageConfig.AspectRatio, cfg.ImageConfig.ImageSize = normalizeGoogleImageShape(r.Size, r.Resolution)
-	if r.Extra != nil {
-		if v, ok := r.Extra["person_generation"].(string); ok {
-			cfg.ImageConfig.PersonGeneration = v
-		}
+	cfg.ImageConfig, err = googleImageConfig(r)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ImageConfig.Task == genai.ImageTaskUpscale {
+		cfg.ResponseModalities = []string{"IMAGE"}
+	}
+	if level := utils.GetStringExtra(r.Extra, "thinking_level"); level != "" {
+		cfg.ThinkingConfig = &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevel(strings.ToUpper(level))}
+	}
+	if types := googleImageSearch(r); types != nil {
+		cfg.Tools = append(cfg.Tools, &genai.Tool{GoogleSearch: &genai.GoogleSearch{SearchTypes: types}})
 	}
 	return cfg, nil
 }
 
-func (a *GoogleAdaptor) toVidCfg(r *dto.MediaRequest) *genai.GenerateVideosConfig {
-	cfg := &genai.GenerateVideosConfig{}
-	if r.N > 0 {
-		cfg.NumberOfVideos = int32(r.N)
-	}
-	if r.Size != "" {
-		cfg.AspectRatio = r.Size
-	}
-	if r.Resolution != "" {
-		cfg.Resolution = r.Resolution
-	}
-	if duration, ok := intValue(r.Duration); ok && duration > 0 {
-		cfg.DurationSeconds = genai.Ptr(int32(duration))
-	}
-	if r.Fps > 0 {
-		cfg.FPS = genai.Ptr(int32(r.Fps))
-	}
-	if r.Seed != 0 {
-		cfg.Seed = genai.Ptr(int32(r.Seed))
-	}
-	if r.Extra != nil {
-		if v, ok := r.Extra["negative_prompt"].(string); ok {
-			cfg.NegativePrompt = v
-		}
-		if v, ok := r.Extra["person_generation"].(string); ok {
-			cfg.PersonGeneration = v
-		}
-		if v, ok := r.Extra["output_gcs_uri"].(string); ok {
-			cfg.OutputGCSURI = v
-		}
-		if v, ok := r.Extra["enhance_prompt"].(bool); ok {
-			cfg.EnhancePrompt = v
-		}
-		if v, ok := r.Extra["generate_audio"].(bool); ok {
-			cfg.GenerateAudio = genai.Ptr(v)
+var googlePixelSize = regexp.MustCompile(`^[1-9][0-9]*[xX][1-9][0-9]*$`)
+
+func googleImageConfig(r *dto.MediaRequest) (*genai.ImageConfig, error) {
+	ratio, size := normalizeGoogleImageShape(r.Size, r.Resolution)
+	values := [2]string{r.Size, r.Resolution}
+	for i, value := range values {
+		value = strings.TrimSpace(value)
+		switch {
+		case strings.EqualFold(value, "8K"):
+			size = "8K"
+		case strings.ContainsAny(value, "xX"):
+			if !googlePixelSize.MatchString(value) {
+				return nil, fmt.Errorf("invalid google pixel dimensions %q, expected WIDTHxHEIGHT", value)
+			}
+			if strings.TrimSpace(values[1-i]) != "" {
+				return nil, fmt.Errorf("google custom pixel dimensions cannot be combined with another size or aspect ratio")
+			}
+			size = strings.ToLower(value)
 		}
 	}
-	return cfg
+	return &genai.ImageConfig{
+		AspectRatio: ratio, ImageSize: size,
+		Background:       genai.Background(strings.ToUpper(utils.GetStringExtra(r.Extra, "image_background"))),
+		Task:             genai.ImageTask(strings.ToUpper(utils.GetStringExtra(r.Extra, "image_task"))),
+		PersonGeneration: utils.GetStringExtra(r.Extra, "person_generation"),
+	}, nil
+}
+
+func googleImageSearch(r *dto.MediaRequest) *genai.SearchTypes {
+	web, _ := utils.GetBoolExtra(r.Extra, "web_search")
+	image, _ := utils.GetBoolExtra(r.Extra, "image_search")
+	if !web && !image {
+		return nil
+	}
+	types := &genai.SearchTypes{}
+	if web {
+		types.WebSearch = &genai.WebSearch{}
+	}
+	if image {
+		types.ImageSearch = &genai.ImageSearch{}
+	}
+	return types
+}
+
+type googleImageReference struct {
+	url  string
+	role genai.ImageReferenceType
+}
+
+func googleImageReferences(images []string, mask any) ([]googleImageReference, error) {
+	refs := make([]googleImageReference, 0, len(images)+1)
+	for _, image := range images {
+		refs = append(refs, googleImageReference{url: image})
+	}
+	if mask != nil {
+		masks := utils.ContentImageURLs(mask)
+		if len(images) == 0 || len(masks) != 1 || strings.TrimSpace(masks[0]) == "" {
+			return nil, fmt.Errorf("google masked editing requires a base image and one PNG mask")
+		}
+		refs[0].role = genai.ImageReferenceTypeBaseImage
+		refs = append(refs, googleImageReference{url: masks[0], role: genai.ImageReferenceTypeMask})
+	}
+	return refs, nil
 }
 
 func (a *GoogleAdaptor) toVidResp(ctx context.Context, op *genai.GenerateVideosOperation) (*dto.MediaResponse, error) {
@@ -474,14 +493,14 @@ func normalizeGoogleMediaModel(model string) string {
 }
 
 func isGoogleGenerateContentImageModel(model string) bool {
-	model = strings.ToLower(strings.TrimSpace(model))
+	model = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
 	if model == "" {
 		return false
 	}
 	if strings.HasPrefix(model, "imagen-") {
 		return false
 	}
-	return strings.Contains(model, "image")
+	return strings.HasPrefix(model, "gemini-nano-banana-") || strings.Contains(model, "image")
 }
 
 func googleMessageParts(ctx context.Context, httpClient *http.Client, m dto.Message, includeExtraImages bool, r *dto.MediaRequest) ([]*genai.Part, error) {
@@ -649,7 +668,16 @@ func googleAllImageInputs(r *dto.MediaRequest) []string {
 }
 
 func googleMessageImageInputs(msg dto.Message) []string {
-	return compactGoogleImageInputs([]string{msg.ImageURL})
+	images := compactGoogleImageInputs([]string{msg.ImageURL})
+	switch msg.Content.(type) {
+	case []any, []map[string]any, map[string]any:
+		for _, part := range arkContentPartsFromValue(msg.Content) {
+			if part.ImageURL != nil {
+				images = append(images, part.ImageURL.URL)
+			}
+		}
+	}
+	return images
 }
 
 func googleExtraImageInputs(r *dto.MediaRequest) []string {
@@ -737,36 +765,30 @@ func googleContentResponse(resp *genai.GenerateContentResponse) *dto.MediaRespon
 	}
 
 	res.ID, res.Model = resp.ResponseID, resp.ModelVersion
-	if resp.UsageMetadata != nil {
-		usage := resp.UsageMetadata
-		res.Usage = usageFromValue(usage)
-		res.Usage.PromptTokens = int(usage.PromptTokenCount + usage.ToolUsePromptTokenCount)
-		res.Usage.CompletionTokens = int(usage.CandidatesTokenCount + usage.ThoughtsTokenCount)
-		res.Usage.TotalTokens = int(usage.TotalTokenCount)
-	}
+	res.Usage = googleContentUsage(resp.UsageMetadata)
+	var order []map[string]any
+	metadata := map[string]any{}
+	grounding := map[int]*genai.GroundingMetadata{}
 	for _, cand := range resp.Candidates {
 		if cand == nil {
 			continue
 		}
 		choice := dto.ChatChoice{Index: int(cand.Index), Message: dto.Message{Role: "assistant"}, FinishReason: string(cand.FinishReason)}
 		var text strings.Builder
-		var parts []*genai.Part
-		if cand.Content != nil {
-			parts = cand.Content.Parts
+		if cand.GroundingMetadata != nil {
+			grounding[choice.Index] = cand.GroundingMetadata
 		}
-		for _, part := range parts {
-			if part == nil || part.Thought {
-				continue
+		for part := range googleVisibleParts(cand) {
+			if part.Text != "" {
+				text.WriteString(part.Text)
+				order = append(order, map[string]any{"candidate_index": choice.Index, "text": part.Text})
 			}
-			text.WriteString(part.Text)
 			if part.FunctionCall != nil {
 				choice.Message.ToolCalls = append(choice.Message.ToolCalls, googleToolCall(part, choice.Index, len(choice.Message.ToolCalls)))
 			}
-			if part.InlineData != nil && len(part.InlineData.Data) > 0 {
-				res.Data = append(res.Data, dto.ImageData{B64JSON: base64.StdEncoding.EncodeToString(part.InlineData.Data), MIMEType: part.InlineData.MIMEType})
-			}
-			if part.FileData != nil && part.FileData.FileURI != "" {
-				res.Data = append(res.Data, dto.ImageData{URL: part.FileData.FileURI, MIMEType: part.FileData.MIMEType})
+			if image, ok := googlePartImage(part); ok {
+				order = append(order, map[string]any{"candidate_index": choice.Index, "image_index": len(res.Data)})
+				res.Data = append(res.Data, image)
 			}
 		}
 		choice.Message.Content = text.String()
@@ -780,8 +802,49 @@ func googleContentResponse(resp *genai.GenerateContentResponse) *dto.MediaRespon
 	}
 	if len(res.Data) > 0 {
 		res.URL = res.Data[0].URL
+		metadata["content_parts"] = order
+	}
+	if len(grounding) > 0 {
+		metadata["grounding_metadata"] = grounding
+	}
+	if len(metadata) > 0 {
+		res.Metadata = metadata
 	}
 	return res
+}
+
+func googleContentUsage(usage *genai.GenerateContentResponseUsageMetadata) dto.Usage {
+	if usage == nil {
+		return dto.Usage{}
+	}
+	result := usageFromValue(usage)
+	result.PromptTokens = int(usage.PromptTokenCount + usage.ToolUsePromptTokenCount)
+	result.CompletionTokens = int(usage.CandidatesTokenCount + usage.ThoughtsTokenCount)
+	result.TotalTokens = int(usage.TotalTokenCount)
+	return result
+}
+
+func googleVisibleParts(candidate *genai.Candidate) iter.Seq[*genai.Part] {
+	return func(yield func(*genai.Part) bool) {
+		if candidate.Content == nil {
+			return
+		}
+		for _, part := range candidate.Content.Parts {
+			if part != nil && !part.Thought && !yield(part) {
+				return
+			}
+		}
+	}
+}
+
+func googlePartImage(part *genai.Part) (dto.ImageData, bool) {
+	if blob := part.InlineData; blob != nil && len(blob.Data) > 0 {
+		return dto.ImageData{B64JSON: base64.StdEncoding.EncodeToString(blob.Data), MIMEType: blob.MIMEType}, true
+	}
+	if file := part.FileData; file != nil && file.FileURI != "" {
+		return dto.ImageData{URL: file.FileURI, MIMEType: file.MIMEType}, true
+	}
+	return dto.ImageData{}, false
 }
 
 type googleStream struct {
@@ -789,6 +852,7 @@ type googleStream struct {
 	stop       func()
 	pending    []*dto.StreamToken
 	toolCounts map[int]int
+	imageCount int
 }
 
 func (w *googleStream) Next(ctx context.Context) (*dto.StreamToken, error) {
@@ -803,40 +867,62 @@ func (w *googleStream) Next(ctx context.Context) (*dto.StreamToken, error) {
 		if err != nil {
 			return nil, err
 		}
-		converted := googleContentResponse(resp)
-		for _, choice := range converted.Choices {
-			text, _ := choice.Message.Content.(string)
-			if text == "" && choice.FinishReason == "" && len(choice.Message.ToolCalls) == 0 {
-				continue
-			}
-			token := &dto.StreamToken{Text: text, Type: "text", Index: choice.Index, FinishReason: choice.FinishReason}
-			if text == "" {
-				token.Type = "finish"
-			}
-			for _, call := range choice.Message.ToolCalls {
-				if w.toolCounts == nil {
-					w.toolCounts = make(map[int]int)
-				}
-				index := w.toolCounts[choice.Index]
-				w.toolCounts[choice.Index]++
-				if strings.HasPrefix(call.ID, "google_call_") {
-					call.ID = fmt.Sprintf("google_call_%d_%d", choice.Index, index)
-				}
-				token.Type = "function_call"
-				token.ToolCalls = append(token.ToolCalls, dto.ToolCallDelta{Index: index, ID: call.ID, Type: call.Type, Metadata: call.Metadata, Function: dto.ToolCallFunctionDelta{Name: call.Function.Name, Arguments: string(call.Function.Arguments)}})
-			}
-			w.pending = append(w.pending, token)
+		if resp == nil {
+			continue
 		}
-		for index, data := range converted.Data {
-			w.pending = append(w.pending, googleImageToken(index, data))
+		for _, candidate := range resp.Candidates {
+			if candidate != nil {
+				w.appendCandidate(candidate)
+			}
 		}
-		if resp != nil && resp.UsageMetadata != nil {
-			w.pending = append(w.pending, &dto.StreamToken{Type: "usage", Usage: &converted.Usage})
+		if resp.UsageMetadata != nil {
+			usage := googleContentUsage(resp.UsageMetadata)
+			w.pending = append(w.pending, &dto.StreamToken{Type: "usage", Usage: &usage})
 		}
 	}
 	token := w.pending[0]
 	w.pending = w.pending[1:]
 	return token, nil
+}
+
+func (w *googleStream) appendCandidate(candidate *genai.Candidate) {
+	index := int(candidate.Index)
+	start := len(w.pending)
+	finish := string(candidate.FinishReason)
+	for part := range googleVisibleParts(candidate) {
+		if part.Text != "" {
+			w.pending = append(w.pending, &dto.StreamToken{Type: "text", Index: index, Text: part.Text})
+		}
+		if img, ok := googlePartImage(part); ok {
+			w.pending = append(w.pending, googleImageToken(w.imageCount, img))
+			w.imageCount++
+		}
+		if part.FunctionCall != nil {
+			if w.toolCounts == nil {
+				w.toolCounts = make(map[int]int)
+			}
+			i := w.toolCounts[index]
+			w.toolCounts[index]++
+			call := googleToolCall(part, index, i)
+			delta := dto.ToolCallDelta{Index: i, ID: call.ID, Type: call.Type, Metadata: call.Metadata, Function: dto.ToolCallFunctionDelta{Name: call.Function.Name, Arguments: string(call.Function.Arguments)}}
+			w.pending = append(w.pending, &dto.StreamToken{Type: "function_call", Index: index, ToolCalls: []dto.ToolCallDelta{delta}})
+			finish = "tool_calls"
+		}
+	}
+	if finish != "" || candidate.GroundingMetadata != nil {
+		if len(w.pending) == start || w.pending[len(w.pending)-1].Type == "image" {
+			kind := "finish"
+			if finish == "" {
+				kind = "event"
+			}
+			w.pending = append(w.pending, &dto.StreamToken{Type: kind, Index: index})
+		}
+		last := w.pending[len(w.pending)-1]
+		last.FinishReason = finish
+		if candidate.GroundingMetadata != nil {
+			last.Metadata = map[string]any{"grounding_metadata": candidate.GroundingMetadata}
+		}
+	}
 }
 
 func (w *googleStream) Close() error {

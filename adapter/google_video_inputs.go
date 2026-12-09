@@ -8,7 +8,6 @@ import (
 
 	"github.com/YspCoder/omnigo/dto"
 	"github.com/YspCoder/omnigo/utils"
-	"google.golang.org/genai"
 )
 
 // Veo accepts at most three asset reference images per request.
@@ -21,7 +20,7 @@ const maxGoogleVideoReferenceImages = 3
 //	last_frame        string    end frame; requires first_frame
 //	reference_images  []string  asset references (reference-to-video)
 //
-// Values may be HTTP(S) URLs, data URLs or gs:// URIs. Reference images cannot
+// Values may be HTTP(S) URLs or data URLs. Reference images cannot
 // be combined with frames, matching the Veo task types.
 type googleVideoFrames struct {
 	first, last string
@@ -46,38 +45,31 @@ func googleVideoFramesFromRequest(r *dto.MediaRequest) (googleVideoFrames, error
 	return frames, nil
 }
 
-// apply loads the frames, sets the end frame and references on config, and
-// returns the start frame for GenerateVideos.
-func (f googleVideoFrames) apply(ctx context.Context, httpClient *http.Client, config *genai.GenerateVideosConfig) (*genai.Image, error) {
-	var first *genai.Image
-	var err error
-	if f.first != "" {
-		if first, err = googleVideoImage(ctx, httpClient, f.first); err != nil {
-			return nil, err
+func (f googleVideoFrames) apply(ctx context.Context, httpClient *http.Client, instance map[string]any) error {
+	for _, frame := range []struct{ key, url string }{{"image", f.first}, {"lastFrame", f.last}} {
+		if frame.url != "" {
+			image, err := googleVideoImage(ctx, httpClient, frame.url)
+			if err != nil {
+				return err
+			}
+			instance[frame.key] = image
 		}
 	}
-	if f.last != "" {
-		if config.LastFrame, err = googleVideoImage(ctx, httpClient, f.last); err != nil {
-			return nil, err
-		}
-	}
+	var references []map[string]any
 	for _, raw := range f.references {
 		image, err := googleVideoImage(ctx, httpClient, raw)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		config.ReferenceImages = append(config.ReferenceImages, &genai.VideoGenerationReferenceImage{
-			Image:         image,
-			ReferenceType: genai.VideoGenerationReferenceTypeAsset,
-		})
+		references = append(references, map[string]any{"image": image, "referenceType": "ASSET"})
 	}
-	return first, nil
+	if len(references) > 0 {
+		instance["referenceImages"] = references
+	}
+	return nil
 }
 
-func googleVideoImage(ctx context.Context, httpClient *http.Client, raw string) (*genai.Image, error) {
-	if strings.HasPrefix(strings.ToLower(raw), "gs://") {
-		return &genai.Image{GCSURI: raw, MIMEType: googleImageMIMEType(raw)}, nil
-	}
+func googleVideoImage(ctx context.Context, httpClient *http.Client, raw string) (map[string]any, error) {
 	part, err := googleImagePartFromInput(ctx, httpClient, raw)
 	if err != nil {
 		return nil, err
@@ -85,5 +77,5 @@ func googleVideoImage(ctx context.Context, httpClient *http.Client, raw string) 
 	if part.InlineData == nil {
 		return nil, fmt.Errorf("unsupported google video image input %q", raw)
 	}
-	return &genai.Image{ImageBytes: part.InlineData.Data, MIMEType: part.InlineData.MIMEType}, nil
+	return map[string]any{"bytesBase64Encoded": part.InlineData.Data, "mimeType": part.InlineData.MIMEType}, nil
 }

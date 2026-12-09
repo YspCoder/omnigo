@@ -1081,9 +1081,11 @@ func main() {
 
 Google 适配器对不同模型使用不同接口：
 
-- `imagen-*` 图像模型走 `GenerateImages` / `predict`
+- `imagen-*` 图像模型走 `predict`
 - `gemini-*` 原生图像生成模型走 `GenerateContent`，并通过 `responseModalities=["TEXT","IMAGE"]` 返回图像
-- 视频模型继续走 `GenerateVideos`
+- Veo 视频模型走 `predictLongRunning`，使用返回的任务 ID 查询结果
+
+Nano Banana 3 的模型名为 `gemini-nano-banana-3`。8K、放大、透明 PNG、掩码、分层 SVG 和图文混排的请求参数见 [Nano Banana 3 用法](docs/provider-capabilities.md#google-nano-banana-3)。
 
 ```go
 package main

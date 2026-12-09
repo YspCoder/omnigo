@@ -17,18 +17,18 @@ import (
 	"google.golang.org/genai"
 )
 
-// Interactions uses the current steps protocol. The pinned genai SDK has no
-// Interactions service, so this transport follows /api/interactions-api directly.
+// Interactions uses the steps protocol and preserves the native steps for replay.
 func googleUsesInteractions(cfg *ProviderConfig, r *dto.MediaRequest) bool {
 	return cfg != nil && strings.EqualFold(cfg.ChatProtocol, "interactions") || r != nil && r.Options["api"] == "interactions"
 }
 
 type googleInteractionContent struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	Data     string `json:"data,omitempty"`
-	URI      string `json:"uri,omitempty"`
-	MIMEType string `json:"mime_type,omitempty"`
+	Type        string           `json:"type"`
+	Text        string           `json:"text,omitempty"`
+	Data        string           `json:"data,omitempty"`
+	URI         string           `json:"uri,omitempty"`
+	MIMEType    string           `json:"mime_type,omitempty"`
+	Annotations []map[string]any `json:"annotations,omitempty"`
 }
 
 type googleInteractionStep struct {
@@ -98,7 +98,7 @@ func googleInteractionPayload(r *dto.MediaRequest, stream bool) (map[string]inte
 	}
 	var steps []interface{}
 	messages := utils.NonSystemMessages(r.Messages)
-	if len(messages) == 0 && r.Prompt != "" {
+	if len(messages) == 0 && (r.Prompt != "" || len(googleExtraImageInputs(r)) > 0) {
 		messages = []dto.Message{{Role: "user", Content: r.Prompt}}
 	}
 	lastUser := lastGoogleUserMessageIndex(messages)
@@ -116,17 +116,32 @@ func googleInteractionPayload(r *dto.MediaRequest, stream bool) (map[string]inte
 			continue
 		}
 		var content []googleInteractionContent
-		if text, ok := messageContentText(message.Content); ok && text != "" {
+		text, _ := messageContentText(message.Content)
+		if index == lastUser {
+			text = googleImageCountPrompt(firstNonEmptyString(text, r.Prompt), r)
+		}
+		if text != "" {
 			content = append(content, googleInteractionContent{Type: "text", Text: text})
 		}
 		images := googleMessageImageInputs(message)
+		var mask any
 		if index == lastUser {
 			images = append(images, googleExtraImageInputs(r)...)
+			if r.Type == dto.MediaTypeImage {
+				mask = r.Extra["mask"]
+			}
 		}
-		for _, image := range images {
-			part := googleInteractionContent{Type: "image", URI: image}
-			if strings.HasPrefix(image, "data:") {
-				mime, data, err := decodeDataURL(image)
+		refs, err := googleImageReferences(images, mask)
+		if err != nil {
+			return nil, err
+		}
+		for _, image := range refs {
+			part := googleInteractionContent{Type: "image", URI: image.url}
+			if image.role != "" {
+				part.Annotations = []map[string]any{{"type": "image_metadata", "reference_type": strings.ToLower(string(image.role))}}
+			}
+			if strings.HasPrefix(image.url, "data:") {
+				mime, data, err := decodeDataURL(image.url)
 				if err != nil {
 					return nil, err
 				}
@@ -155,9 +170,12 @@ func googleInteractionPayload(r *dto.MediaRequest, stream bool) (map[string]inte
 			toolNames[call.ID] = call.Function.Name
 		}
 	}
-	payload["input"] = steps
-	if len(r.Tools) > 0 {
-		payload["tools"] = toOpenAIResponsesTools(r.Tools)
+	if len(steps) > 0 {
+		payload["input"] = steps
+	}
+	var tools []any
+	for _, tool := range toOpenAIResponsesTools(r.Tools) {
+		tools = append(tools, tool)
 	}
 	generation := map[string]interface{}{}
 	if temperature, ok := requestTemperature(r); ok {
@@ -178,23 +196,55 @@ func googleInteractionPayload(r *dto.MediaRequest, stream bool) (map[string]inte
 			generation["tool_choice"] = mode
 		}
 	}
-	if len(generation) > 0 {
-		payload["generation_config"] = generation
-	}
 	if r.Type == dto.MediaTypeImage {
-		ratio, size := normalizeGoogleImageShape(r.Size, r.Resolution)
+		image, err := googleImageConfig(r)
+		if err != nil {
+			return nil, err
+		}
 		format := map[string]interface{}{"type": "image"}
-		if ratio != "" {
-			format["aspect_ratio"] = ratio
+		if image.AspectRatio != "" {
+			format["aspect_ratio"] = image.AspectRatio
 		}
-		if size != "" {
-			format["image_size"] = size
+		if image.ImageSize != "" {
+			format["image_size"] = image.ImageSize
 		}
-		payload["response_format"] = []interface{}{map[string]interface{}{"type": "text"}, format}
+		if image.Background != "" {
+			format["background"] = strings.ToLower(string(image.Background))
+		}
+		if strings.HasPrefix(r.ResponseFormat, "image/") {
+			format["mime_type"] = r.ResponseFormat
+		}
+		if image.Task != "" {
+			generation["image_config"] = map[string]string{"task": strings.ToLower(string(image.Task))}
+		}
+		if level := utils.GetStringExtra(r.Extra, "thinking_level"); level != "" {
+			generation["thinking_level"] = strings.ToLower(level)
+		}
+		if search := googleImageSearch(r); search != nil {
+			var types []string
+			if search.WebSearch != nil {
+				types = append(types, "web_search")
+			}
+			if search.ImageSearch != nil {
+				types = append(types, "image_search")
+			}
+			tools = append(tools, map[string]any{"type": "google_search", "search_types": types})
+		}
+		if image.Task == genai.ImageTaskUpscale {
+			payload["response_format"] = format
+		} else {
+			payload["response_format"] = []interface{}{map[string]interface{}{"type": "text"}, format}
+		}
 	} else if r.Schema != nil {
 		payload["response_format"] = map[string]interface{}{"type": "text", "mime_type": "application/json", "schema": r.Schema}
 	}
-	for _, key := range []string{"input", "previous_interaction_id", "store", "background", "generation_config", "response_format", "tools", "system_instruction", "agent", "agent_config"} {
+	if len(tools) > 0 {
+		payload["tools"] = tools
+	}
+	if len(generation) > 0 {
+		payload["generation_config"] = generation
+	}
+	for _, key := range []string{"input", "previous_interaction_id", "store", "background", "generation_config", "response_format", "response_modalities", "tools", "system_instruction", "agent", "agent_config"} {
 		if value, ok := r.Extra[key]; ok {
 			payload[key] = value
 		}
@@ -213,6 +263,20 @@ func googleInteractionRequest(ctx context.Context, cfg *ProviderConfig, method, 
 	if cfg == nil {
 		cfg = &ProviderConfig{}
 	}
+	client, err := providerHTTPClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	headers := http.Header{}
+	headers.Set("x-goog-api-key", cfg.APIKey)
+	headers.Set("Api-Revision", "2026-05-20")
+	for key, value := range cfg.Headers {
+		headers.Set(key, value)
+	}
+	return googleJSONRequest(ctx, client, method, endpoint, headers, payload)
+}
+
+func googleJSONRequest(ctx context.Context, client *http.Client, method, endpoint string, headers http.Header, payload any) (*http.Response, error) {
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -225,15 +289,8 @@ func googleInteractionRequest(ctx context.Context, cfg *ProviderConfig, method, 
 	if err != nil {
 		return nil, err
 	}
+	request.Header = headers
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("x-goog-api-key", cfg.APIKey)
-	for key, value := range cfg.Headers {
-		request.Header.Set(key, value)
-	}
-	client, err := providerHTTPClient(cfg)
-	if err != nil {
-		return nil, err
-	}
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
@@ -241,7 +298,7 @@ func googleInteractionRequest(ctx context.Context, cfg *ProviderConfig, method, 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		defer response.Body.Close()
 		raw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-		return nil, fmt.Errorf("google interactions: HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, fmt.Errorf("google API: HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	return response, nil
 }

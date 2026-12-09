@@ -3,10 +3,12 @@ package adapter
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,92 @@ import (
 	"github.com/YspCoder/omnigo/dto"
 	"google.golang.org/genai"
 )
+
+func TestGoogleNanoBananaMedia(t *testing.T) {
+	const model = "gemini-nano-banana-3"
+	const wire = `{"candidates":[{"content":{"parts":[{"text":"layers"},{"inlineData":{"data":"YQ==","mimeType":"image/svg+xml"}},{"text":"preview"},{"inlineData":{"data":"Yg==","mimeType":"image/png"}}]}}]}`
+	request := &dto.MediaRequest{Type: dto.MediaTypeImage, Model: model, Resolution: "8K", Prompt: "Draw a poster", Extra: map[string]any{"image_task": "SVG_LAYERING"}}
+	cfg := &ProviderConfig{APIKey: "test", HTTPClient: &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+		var body struct {
+			GenerationConfig genai.GenerateContentConfig
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if img := body.GenerationConfig.ImageConfig; img == nil || img.Task != genai.ImageTaskSvgLayering || img.ImageSize != "8K" {
+			t.Fatalf("image config = %+v", img)
+		}
+		data, mime := wire, "application/json"
+		switch r.URL.Path {
+		case "/v1beta/models/" + model + ":generateContent":
+		case "/v1beta/models/" + model + ":streamGenerateContent":
+			data, mime = "data: "+wire+"\n\n", "text/event-stream"
+		default:
+			t.Fatalf("unexpected endpoint %s", r.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {mime}}, Body: io.NopCloser(strings.NewReader(data))}, nil
+	})}}
+	a := &GoogleAdaptor{}
+	result, err := a.Media(t.Context(), cfg, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := result.Metadata["content_parts"].([]map[string]any)
+	if len(parts) != 4 || parts[1]["image_index"] != 0 || parts[2]["text"] != "preview" || len(result.Data) != 2 || result.Data[0].MIMEType != "image/svg+xml" || result.Data[1].MIMEType != "image/png" {
+		t.Fatalf("response = %+v", result)
+	}
+	stream, err := a.StreamMedia(t.Context(), cfg, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	for _, want := range []string{"layers", "YQ==", "preview", "Yg=="} {
+		token, err := stream.Next(t.Context())
+		if err != nil || token.Text != want {
+			t.Fatalf("want %s, got %+v, %v", want, token, err)
+		}
+	}
+}
+
+func TestGoogleNanoBananaImageOptions(t *testing.T) {
+	const image = "data:image/png;base64,YQ=="
+	request := &dto.MediaRequest{Type: dto.MediaTypeImage, Size: "1536X1024", Extra: map[string]any{
+		"image": image, "mask": image, "image_background": "transparent",
+		"web_search": true, "image_search": true, "thinking_level": "high",
+	}}
+	a := &GoogleAdaptor{}
+	cfg, err := a.toImgContentCfg(request)
+	if err != nil || cfg.ImageConfig.ImageSize != "1536x1024" || cfg.ImageConfig.Background != genai.BackgroundTransparent || cfg.ThinkingConfig.ThinkingLevel != genai.ThinkingLevelHigh {
+		t.Fatalf("config=%+v error=%v", cfg, err)
+	}
+	if types := cfg.Tools[0].GoogleSearch.SearchTypes; types.WebSearch == nil || types.ImageSearch == nil {
+		t.Fatalf("search types=%+v", types)
+	}
+	contents, err := a.toMediaPromptContents(t.Context(), nil, request)
+	if err != nil || len(contents[0].Parts) != 2 || contents[0].Parts[0].ImageMetadata.ReferenceType != genai.ImageReferenceTypeBaseImage || contents[0].Parts[1].ImageMetadata.ReferenceType != genai.ImageReferenceTypeMask {
+		t.Fatalf("masked input=%+v error=%v", contents, err)
+	}
+	request.Resolution = "16:9"
+	if _, err := a.toImgContentCfg(request); err == nil {
+		t.Fatal("accepted pixel dimensions with an aspect ratio")
+	}
+	request.Size, request.Resolution = "", "4K"
+	request.Extra = map[string]any{"image": image, "image_task": "UPSCALE"}
+	cfg, err = a.toImgContentCfg(request)
+	if err != nil || !slices.Equal(cfg.ResponseModalities, []string{"IMAGE"}) {
+		t.Fatalf("upscale config=%+v error=%v", cfg, err)
+	}
+	payload, err := googleInteractionPayload(request, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(payload)
+	for _, field := range []string{`"task":"upscale"`, `"image_size":"4K"`, `"type":"user_input"`, `"data":"YQ=="`} {
+		if !strings.Contains(string(raw), field) {
+			t.Fatalf("missing %s in %s", field, raw)
+		}
+	}
+}
 
 func TestGoogleClientUsesConfiguredBaseURL(t *testing.T) {
 	const baseURL = "https://gateway.example.com/gemini/"
