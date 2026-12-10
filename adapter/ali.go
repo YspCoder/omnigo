@@ -38,6 +38,8 @@ const (
 	aliVideoModeReference = "reference-to-video"
 	aliVideoModeAnimate   = "animate-mix"
 	aliVideoModeAvatar    = "speech-to-video"
+	aliVideoModeEdit      = "edit"
+	aliVideoModeExtend    = "extend"
 )
 
 var aliImageModeEndpoint = map[string]string{
@@ -409,6 +411,9 @@ func (a *AliAdaptor) buildVideoRequest(r *dto.MediaRequest) (string, map[string]
 
 	mediaProtocol := aliUsesMediaProtocol(model, r, videoMode)
 	aliCopyInputExtras(input, r.Extra)
+	if aliIsHappyWanModel(model) {
+		delete(input, "audio_url")
+	}
 	media, err := aliVideoMedia(r, videoMode)
 	if err != nil {
 		return "", nil, err
@@ -447,6 +452,23 @@ func (a *AliAdaptor) buildVideoRequest(r *dto.MediaRequest) (string, map[string]
 		"input": input,
 	}
 	parameters := aliVideoParameters(r)
+	if aliIsHappyWanModel(model) {
+		if parameters == nil {
+			parameters = map[string]interface{}{}
+		}
+		if _, ok := parameters["reference_task_type"]; !ok {
+			switch videoMode {
+			case aliVideoModeReference:
+				parameters["reference_task_type"] = "reference"
+			case aliVideoModeEdit:
+				parameters["reference_task_type"] = "edit"
+			case aliVideoModeExtend:
+				parameters["reference_task_type"] = "extend"
+			default:
+				parameters["reference_task_type"] = "auto"
+			}
+		}
+	}
 	if len(parameters) > 0 {
 		payload["parameters"] = parameters
 	}
@@ -731,6 +753,7 @@ func aliVideoParameters(r *dto.MediaRequest) (parameters map[string]interface{})
 		"shot_type",
 		"audio",
 		"template",
+		"reference_task_type",
 	} {
 		if value, ok := r.Extra[key]; ok && value != nil {
 			parameters[key] = value
@@ -767,6 +790,20 @@ func aliCollectVideos(r *dto.MediaRequest) []string {
 	return compactStrings(out)
 }
 
+func aliCollectAudio(r *dto.MediaRequest) []string {
+	if r == nil {
+		return nil
+	}
+	out := make([]string, 0, 2)
+	for _, key := range []string{"audio_url", "audio", "reference_audio_url"} {
+		if value := strings.TrimSpace(utils.GetStringExtra(r.Extra, key)); value != "" {
+			out = append(out, value)
+		}
+	}
+	out = append(out, utils.GetStringSliceExtra(r.Extra, "audios")...)
+	return compactStrings(out)
+}
+
 const (
 	aliModelFamilyUnknown            = ""
 	aliModelFamilyQwenImage          = "qwen-image"
@@ -786,6 +823,7 @@ func aliMediaInput(r *dto.MediaRequest, videoMode string) []map[string]interface
 	}
 	out := make([]map[string]interface{}, 0, len(files))
 	firstFrameUsed := false
+	happyWan := aliIsHappyWanModel(r.Model)
 	happyHorse := aliIsHappyHorseModel(r.Model)
 	for _, file := range files {
 		urlValue, _ := file["url"].(string)
@@ -796,6 +834,32 @@ func aliMediaInput(r *dto.MediaRequest, videoMode string) []map[string]interface
 		typ, _ := file["type"].(string)
 		typ = strings.ToLower(strings.TrimSpace(typ))
 		mediaType := ""
+		if happyWan {
+			switch typ {
+			case "first_frame", "last_frame", "reference_image", "reference_video", "reference_audio":
+				mediaType = typ
+			case "image":
+				if videoMode == aliVideoModeReference || videoMode == aliVideoModeEdit || videoMode == aliVideoModeExtend {
+					mediaType = "reference_image"
+				} else if !firstFrameUsed {
+					mediaType = "first_frame"
+					firstFrameUsed = true
+				} else {
+					mediaType = "last_frame"
+				}
+			case "video":
+				mediaType = "reference_video"
+			case "audio":
+				mediaType = "reference_audio"
+			default:
+				continue
+			}
+			item := copyMap(file)
+			item["type"] = mediaType
+			item["url"] = urlValue
+			out = append(out, item)
+			continue
+		}
 		if happyHorse {
 			switch videoMode {
 			case aliVideoModeImage, aliVideoModeKeyframe:
@@ -867,6 +931,9 @@ func aliVideoMedia(r *dto.MediaRequest, mode string) ([]map[string]interface{}, 
 	media := aliMediaInput(r, mode)
 	raw, explicit := r.Extra["media"]
 	audio := utils.GetStringExtra(r.Extra, "driving_audio")
+	if aliIsHappyWanModel(r.Model) && audio == "" {
+		audio = firstNonEmptyString(utils.GetStringExtra(r.Extra, "audio_url"), utils.GetStringExtra(r.Extra, "audio"), utils.GetStringExtra(r.Extra, "reference_audio_url"))
+	}
 	if !explicit && audio == "" {
 		return media, nil
 	}
@@ -887,10 +954,14 @@ func aliVideoMedia(r *dto.MediaRequest, mode string) ([]map[string]interface{}, 
 		if utils.GetStringExtra(item, "type") == "" || utils.GetStringExtra(item, "url") == "" {
 			return nil, fmt.Errorf("ali media[%d] requires type and url", i)
 		}
-		hasAudio = hasAudio || item["type"] == "driving_audio"
+		hasAudio = hasAudio || item["type"] == "driving_audio" || (aliIsHappyWanModel(r.Model) && item["type"] == "reference_audio")
 	}
 	if audio != "" && !hasAudio {
-		media = append(media, map[string]interface{}{"type": "driving_audio", "url": audio})
+		mediaType := "driving_audio"
+		if aliIsHappyWanModel(r.Model) {
+			mediaType = "reference_audio"
+		}
+		media = append(media, map[string]interface{}{"type": mediaType, "url": audio})
 	}
 	return media, nil
 }
@@ -900,6 +971,11 @@ func aliMediaObjectsFromRequest(r *dto.MediaRequest) []map[string]interface{} {
 	for _, video := range aliCollectVideos(r) {
 		if urlValue := strings.TrimSpace(video); urlValue != "" {
 			files = append(files, map[string]interface{}{"type": "video", "url": urlValue})
+		}
+	}
+	if aliIsHappyWanModel(r.Model) {
+		for _, audio := range aliCollectAudio(r) {
+			files = append(files, map[string]interface{}{"type": "audio", "url": audio})
 		}
 	}
 	return files
@@ -1000,6 +1076,11 @@ func aliResolveVideoMode(r *dto.MediaRequest) string {
 	if mode := normalizeAliVideoMode(utils.GetStringExtra(r.Extra, "mode")); mode != "" {
 		return mode
 	}
+	if aliIsHappyWanModel(r.Model) {
+		if mode := normalizeAliVideoMode(utils.GetStringExtra(r.Extra, "reference_task_type")); mode != "" {
+			return mode
+		}
+	}
 	if mode := normalizeAliVideoMode(r.Model); mode != "" {
 		return mode
 	}
@@ -1018,6 +1099,10 @@ func normalizeAliVideoMode(mode string) string {
 		return aliVideoModeAvatar
 	case strings.Contains(mode, "r2v"), strings.Contains(mode, "reference"):
 		return aliVideoModeReference
+	case strings.Contains(mode, "extend"):
+		return aliVideoModeExtend
+	case strings.Contains(mode, "edit"):
+		return aliVideoModeEdit
 	case strings.Contains(mode, "kf2v"), strings.Contains(mode, "keyframe"):
 		return aliVideoModeKeyframe
 	case strings.Contains(mode, "i2v"), strings.Contains(mode, "img2video"), strings.Contains(mode, "image2video"):
@@ -1046,6 +1131,9 @@ func aliCopyInputExtras(input, extra map[string]interface{}) {
 func aliUsesMediaProtocol(model string, r *dto.MediaRequest, videoMode string) bool {
 	if aliLegacyWanModel(model) {
 		return false
+	}
+	if aliIsHappyWanModel(model) {
+		return true
 	}
 	if !aliIsWanModel(model) && !aliIsHappyHorseModel(model) {
 		return false
@@ -1076,6 +1164,11 @@ func aliIsWanModel(model string) bool {
 func aliIsHappyHorseModel(model string) bool {
 	model = strings.ToLower(strings.TrimSpace(model))
 	return strings.HasPrefix(model, "happyhorse") || strings.Contains(model, "/happyhorse")
+}
+
+func aliIsHappyWanModel(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(model, "happywan") || strings.Contains(model, "/happywan")
 }
 
 func aliEndpointOverride(r *dto.MediaRequest, fallback string) string {

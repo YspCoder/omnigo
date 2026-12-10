@@ -43,3 +43,38 @@ func TestAliNativeVideoMedia(t *testing.T) {
 		t.Fatalf("legacy input=%v", input)
 	}
 }
+
+func TestAliHappyWanVideoRequest(t *testing.T) {
+	r := &dto.MediaRequest{
+		Type:       dto.MediaTypeVideo,
+		Model:      "happywan",
+		Prompt:     "make a cinematic transition",
+		Resolution: "720P",
+		Size:       "16:9",
+		Duration:   8,
+		Extra: map[string]interface{}{
+			"image":               "https://example.com/first.png",
+			"images":              []string{"https://example.com/last.png"},
+			"video":               "https://example.com/reference.mp4",
+			"reference_audio_url": "https://example.com/reference.mp3",
+			"reference_task_type": "reference",
+		},
+	}
+
+	endpoint, payload, err := (&AliAdaptor{}).buildVideoRequest(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if endpoint != aliVideoEndpoint {
+		t.Fatalf("endpoint = %q, want %q", endpoint, aliVideoEndpoint)
+	}
+	input := payload["input"].(map[string]interface{})
+	media := input["media"].([]map[string]interface{})
+	if len(media) != 4 || media[0]["type"] != "reference_image" || media[1]["type"] != "reference_image" || media[2]["type"] != "reference_video" || media[3]["type"] != "reference_audio" {
+		t.Fatalf("media = %#v", media)
+	}
+	parameters := payload["parameters"].(map[string]interface{})
+	if parameters["reference_task_type"] != "reference" || parameters["resolution"] != "720P" || parameters["ratio"] != "16:9" || parameters["duration"] != 8 {
+		t.Fatalf("parameters = %#v", parameters)
+	}
+}
